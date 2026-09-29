@@ -10,21 +10,24 @@
 import type {
 	AssistantMessage,
 	ChatMessage,
+	ContentPart,
+	ImageInput,
 	ToolCallOutput,
 	ToolChoice,
 	ToolDefinition,
 	ToolMessage,
 } from "../openai/types.ts";
 import { extractToolCalls, hasToolCall } from "./parser.ts";
-import { buildToolPrompt, detectLanguage } from "./prompt.ts";
+import { buildToolPrompt, detectLanguage, type ToolPromptLang } from "./prompt.ts";
 
 export interface ConvertedPrompt {
 	prompt: string;
 	/** Whether tools are active after applying tool_choice */
 	hasTools: boolean;
+	images: ImageInput[];
 }
 
-function detectLang(messages: ChatMessage[]): "en" | "cn" {
+function detectLang(messages: ChatMessage[]): ToolPromptLang {
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const msg = messages[i];
 		if (msg?.role === "user") {
@@ -41,6 +44,11 @@ function extractTextContent(content: string | { type: string; text?: string }[])
 		.filter((p) => p.type === "text")
 		.map((p) => p.text ?? "")
 		.join("");
+}
+
+function extractImages(content: string | ContentPart[]): ImageInput[] {
+	if (typeof content === "string") return [];
+	return content.flatMap((part) => (part.type === "image_url" && part.image_url ? [part.image_url] : []));
 }
 
 function formatAssistantMsg(msg: AssistantMessage): string | null {
@@ -130,6 +138,8 @@ export function buildPromptFromMessages(
 	const hasTools = effective.tools.length > 0;
 	const parts: string[] = [];
 	const lang = detectLang(messages);
+	const lastUser = [...messages].reverse().find((msg) => msg?.role === "user");
+	const images = lastUser?.role === "user" ? extractImages(lastUser.content) : [];
 
 	if (hasTools) {
 		parts.push(buildToolPrompt(effective.tools, lang, effective.forceUse));
@@ -151,15 +161,32 @@ export function buildPromptFromMessages(
 		);
 	}
 
-	return { prompt: parts.join("\n\n"), hasTools };
+	return { prompt: parts.join("\n\n"), hasTools, images };
+}
+
+/**
+ * Resolve a model-produced tool name to a requested tool.
+ * Models (esp. via prompt injection) often output a close-but-inexact
+ * hint like "terminal" when the real tool is "run_terminal".
+ */
+function resolveToolName(parsedName: string, requestedTools: ToolDefinition[]): string | null {
+	const exact = requestedTools.find((t) => t.function.name === parsedName);
+	if (exact) return exact.function.name;
+	const lower = parsedName.toLowerCase();
+	const ci = requestedTools.find((t) => t.function.name.toLowerCase() === lower);
+	if (ci) return ci.function.name;
+	const sub = requestedTools.find((t) => {
+		const tn = t.function.name.toLowerCase();
+		return tn.includes(lower) || lower.includes(tn);
+	});
+	return sub ? sub.function.name : null;
 }
 
 /**
  * Parse Claude's text response and detect tool calls.
  * Returns either tool_calls or plain text content.
  *
- * When tool_calls are detected, content is set to null per OpenAI standard
- * (GPT-4 returns content: null when making tool calls).
+ * When a tool call follows assistant prose, preserve that prose as content.
  */
 export function parseToolResponse(
 	text: string,
@@ -175,7 +202,15 @@ export function parseToolResponse(
 
 	const validToolNames = new Set(requestedTools.map((t) => t.function.name));
 	const parsed = extractToolCalls(text);
-	const validCalls = parsed.filter((c) => validToolNames.has(c.name));
+	const validCalls = [];
+	for (const c of parsed) {
+		if (validToolNames.has(c.name)) {
+			validCalls.push(c);
+			continue;
+		}
+		const resolved = resolveToolName(c.name, requestedTools);
+		if (resolved) validCalls.push({ name: resolved, arguments: c.arguments });
+	}
 
 	if (validCalls.length === 0) {
 		return { content: text, toolCalls: undefined, finishReason: "stop" };
@@ -190,6 +225,24 @@ export function parseToolResponse(
 		},
 	}));
 
-	// Per OpenAI standard: content is null when assistant produces tool_calls
-	return { content: null, toolCalls, finishReason: "tool_calls" };
+	const content = textBeforeToolCall(text);
+	return { content, toolCalls, finishReason: "tool_calls" };
+}
+
+function textBeforeToolCall(text: string): string | null {
+	const starts = [
+		/```tool_json/i,
+		/\btool_json\b/i,
+		/<\s*\/?\s*[|｜]+\s*DSML\s*[|｜]+\s*calls\b/i,
+		/<｜DSML｜invoke\b/,
+		/<\s*\/?\s*[|｜]+\s*DSML\s*[|｜]+\s*invoke\b/i,
+		/<tool_call\b/,
+		/^\s*[A-Za-z_][\w-]*\(.+=.*\)\s*$/m,
+		/\[\s*Calling\s+[A-Za-z_][\w-]*\s+with\s+command\s*:/i,
+		/\{\s*"(?:tool|tool_calls)"\s*:/,
+	]
+		.map((pattern) => pattern.exec(text)?.index ?? -1)
+		.filter((index) => index >= 0);
+	const prefix = text.slice(0, starts.length ? Math.min(...starts) : 0).trim();
+	return prefix || null;
 }

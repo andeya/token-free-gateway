@@ -86,6 +86,21 @@ describe("buildPromptFromMessages", () => {
 		expect(hasTools).toBe(false);
 	});
 
+	test("keeps the latest user images beside the text prompt", () => {
+		const messages: ChatMessage[] = [
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "Describe this" },
+					{ type: "image_url", image_url: { url: "data:image/png;base64,AA==" } },
+				],
+			},
+		];
+		const result = buildPromptFromMessages(messages);
+		expect(result.prompt).toContain("Human: Describe this");
+		expect(result.images).toEqual([{ url: "data:image/png;base64,AA==" }]);
+	});
+
 	test("injects tool definitions when tools provided", () => {
 		const messages: ChatMessage[] = [{ role: "user", content: "List files" }];
 		const { prompt, hasTools } = buildPromptFromMessages(messages, TOOLS);
@@ -180,6 +195,13 @@ describe("buildPromptFromMessages", () => {
 		expect(prompt).toContain("可用工具:");
 	});
 
+	test("detects Russian language and uses RU prompt with no-preamble rule", () => {
+		const messages: ChatMessage[] = [{ role: "user", content: "Посмотри сама на все" }];
+		const { prompt } = buildPromptFromMessages(messages, TOOLS);
+		expect(prompt).toContain("Доступные инструменты:");
+		expect(prompt).toContain("Только блок tool_json, без приветствий");
+	});
+
 	test("handles legacy function role", () => {
 		const messages: ChatMessage[] = [
 			{ role: "user", content: "Hi" },
@@ -234,5 +256,85 @@ describe("parseToolResponse", () => {
 		const result = parseToolResponse(text, undefined);
 		expect(result.finishReason).toBe("stop");
 		expect(result.content).toBe(text);
+	});
+
+	test("parses bracket Calling hallucination into tool_calls", () => {
+		const terminalTools: ToolDefinition[] = [
+			{
+				type: "function",
+				function: {
+					name: "terminal",
+					description: "Run a shell command",
+					parameters: {
+						type: "object",
+						properties: { command: { type: "string" } },
+						required: ["command"],
+					},
+				},
+			},
+		];
+		const text = 'Хорошо, посмотрю сама.\n\n[Calling terminal with command: ls -la "D:/sdktest/tasks/"]';
+		const result = parseToolResponse(text, terminalTools);
+		expect(result.finishReason).toBe("tool_calls");
+		expect(result.content).toBe("Хорошо, посмотрю сама.");
+		expect(result.toolCalls).toHaveLength(1);
+		expect(result.toolCalls?.[0]?.function.name).toBe("terminal");
+		expect(JSON.parse(result.toolCalls?.[0]?.function.arguments ?? "{}")).toEqual({
+			command: 'ls -la "D:/sdktest/tasks/"',
+		});
+	});
+
+	test("converts DeepSeek DSML task invocation into tool_calls", () => {
+		const taskTool: ToolDefinition = {
+			type: "function",
+			function: {
+				name: "task",
+				description: "Delegate work to a subagent",
+				parameters: { type: "object", properties: {} },
+			},
+		};
+		const text = `<｜DSML｜calls><｜DSML｜invoke name="task"><｜DSML｜parameter name="description" string="true">Find tab-opening logic</｜DSML｜parameter><｜DSML｜parameter name="subagent_type" string="true">explore</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜calls>`;
+		const result = parseToolResponse(text, [taskTool]);
+		expect(result.finishReason).toBe("tool_calls");
+		expect(result.content).toBeNull();
+		expect(result.toolCalls?.[0]?.function.name).toBe("task");
+		expect(JSON.parse(result.toolCalls?.[0]?.function.arguments ?? "{}")).toEqual({
+			description: "Find tab-opening logic",
+			subagent_type: "explore",
+		});
+	});
+
+	test("fuzzy-matches Calling hint to run_terminal tool", () => {
+		const terminalTools: ToolDefinition[] = [
+			{
+				type: "function",
+				function: {
+					name: "run_terminal",
+					description: "Run a shell command in terminal",
+					parameters: {
+						type: "object",
+						properties: { command: { type: "string" } },
+						required: ["command"],
+					},
+				},
+			},
+		];
+		const text = "[Calling terminal with command: pwd]";
+		const result = parseToolResponse(text, terminalTools);
+		expect(result.finishReason).toBe("tool_calls");
+		expect(result.toolCalls?.[0]?.function.name).toBe("run_terminal");
+	});
+
+	test("converts Hermes-style function lines into requested tool calls", () => {
+		const tools: ToolDefinition[] = ["search_files", "terminal"].map((name) => ({
+			type: "function",
+			function: { name, description: name, parameters: { type: "object", properties: {} } },
+		}));
+		const text = 'search_files(pattern="SOUL.md", target="files", path="C:/tmp/hermes", limit=20)\nterminal(command="ls -la "$LOCALAPPDATA/hermes" 2>/dev/null | head -50")';
+		const result = parseToolResponse(text, tools);
+		expect(result.finishReason).toBe("tool_calls");
+		expect(result.content).toBeNull();
+		expect(result.toolCalls?.map((call) => call.function.name)).toEqual(["search_files", "terminal"]);
+		expect(JSON.parse(result.toolCalls?.[0]?.function.arguments ?? "{}").limit).toBe(20);
 	});
 });

@@ -1,4 +1,5 @@
 // ---- Request types ----
+import type { ReasoningEffort } from "../providers/model-spec.ts";
 
 export interface ChatCompletionRequest {
 	model: string;
@@ -6,6 +7,7 @@ export interface ChatCompletionRequest {
 	tools?: ToolDefinition[];
 	tool_choice?: ToolChoice;
 	stream?: boolean;
+	reasoning_effort?: ReasoningEffort;
 	temperature?: number;
 	max_tokens?: number;
 	user?: string;
@@ -38,7 +40,12 @@ export interface ToolMessage {
 export interface ContentPart {
 	type: "text" | "image_url";
 	text?: string;
-	image_url?: { url: string; detail?: string };
+	image_url?: ImageInput;
+}
+
+export interface ImageInput {
+	url: string;
+	detail?: string;
 }
 
 export interface ToolDefinition {

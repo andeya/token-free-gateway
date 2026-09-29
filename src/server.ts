@@ -2,11 +2,14 @@ import { authenticate } from "./auth.ts";
 import { BrowserManager } from "./browser/manager.ts";
 import { loadConfig } from "./config.ts";
 import { handleChatCompletions, setRouteTimeoutSec } from "./openai/chat-completions.ts";
+import { resolveConversationKey } from "./openai/conversation-key.ts";
+import { formatChatTrace } from "./openai/chat-trace.ts";
 import { listAuthorizedProviders } from "./providers/auth-store.ts";
 import {
 	checkAllSessions,
 	getClientForModel,
 	listAllModels,
+	refreshModels,
 	resolveModelToProvider,
 } from "./providers/registry.ts";
 
@@ -16,7 +19,7 @@ setRouteTimeoutSec(config.requestTimeoutSec);
 const CORS_HEADERS: Record<string, string> = {
 	"Access-Control-Allow-Origin": "*",
 	"Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-	"Access-Control-Allow-Headers": "Content-Type, Authorization",
+	"Access-Control-Allow-Headers": "Content-Type, Authorization, X-TFG-Conversation-ID",
 };
 
 function withCors(res: Response): Response {
@@ -52,6 +55,10 @@ async function handleRequest(req: Request): Promise<Response> {
 
 	if (pathname === "/v1/models" && req.method === "GET") {
 		return withCors(await handleModelsRoute());
+	}
+
+	if (pathname === "/v1/models/refresh" && req.method === "POST") {
+		return withCors(await handleRefreshModelsRoute());
 	}
 
 	if (pathname.startsWith("/v1/models/") && req.method === "GET") {
@@ -99,10 +106,18 @@ async function handleChatCompletionsRoute(req: Request): Promise<Response> {
 			{ status: 400 },
 		);
 	}
-
+	const startedAt = Date.now();
+	const conversationId = resolveConversationKey(req);
+	const trace = {
+		id: crypto.randomUUID().slice(0, 8),
+		conversationId,
+		model: body.model || "",
+		stream: Boolean(body.stream),
+	};
+	console.log(formatChatTrace(trace, { event: "received" }));
 	const provider = await getClientForModel(body.model || "");
 	if (!provider) {
-		return Response.json(
+		const response = Response.json(
 			{
 				error: {
 					message: `No authorized provider found for model "${body.model || ""}". Run 'token-free-gateway webauth' to authorize providers.`,
@@ -111,9 +126,28 @@ async function handleChatCompletionsRoute(req: Request): Promise<Response> {
 			},
 			{ status: 404 },
 		);
+		console.log(
+			formatChatTrace(trace, { event: "completed", status: response.status, elapsedMs: Date.now() - startedAt }),
+		);
+		return response;
 	}
 
-	return handleChatCompletions(body, provider);
+	try {
+		const response = await handleChatCompletions(body, provider, { conversationId: conversationId ?? undefined });
+		console.log(
+			formatChatTrace(trace, { event: "completed", status: response.status, elapsedMs: Date.now() - startedAt }),
+		);
+		return response;
+	} catch (error) {
+		console.error(
+			formatChatTrace(trace, {
+				event: "failed",
+				error: error instanceof Error ? error.name : "unknown",
+				elapsedMs: Date.now() - startedAt,
+			}),
+		);
+		throw error;
+	}
 }
 
 async function handleModelsRoute(): Promise<Response> {
@@ -128,6 +162,11 @@ async function handleModelsRoute(): Promise<Response> {
 		})),
 	);
 	return Response.json({ object: "list", data });
+}
+
+async function handleRefreshModelsRoute(): Promise<Response> {
+	const report = await refreshModels();
+	return Response.json({ ...report, models: (await listAllModels()).length });
 }
 
 async function handleModelByIdRoute(modelId: string): Promise<Response> {
@@ -165,10 +204,20 @@ console.log(
 	`Authorized providers: ${authorized.length > 0 ? authorized.join(", ") : "none — run 'token-free-gateway webauth' to authorize"}`,
 );
 
-async function gracefulShutdown(signal: string) {
+refreshModels()
+	.then((report) => {
+		console.log(
+			`[models] Startup refresh: ${report.refreshed.length} ok, ${report.failed.length} failed, ${report.models} models`,
+		);
+	})
+	.catch((err) => {
+		console.warn(`[models] Startup refresh failed: ${err instanceof Error ? err.message : String(err)}`);
+	});
+
+function gracefulShutdown(signal: string) {
 	console.log(`\nReceived ${signal}, shutting down...`);
-	await BrowserManager.getInstance().shutdown();
 	server.stop(true);
+	void BrowserManager.getInstance().shutdown().catch(() => {});
 	process.exit(0);
 }
 process.on("SIGINT", () => gracefulShutdown("SIGINT"));
